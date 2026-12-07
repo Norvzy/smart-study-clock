@@ -1,7 +1,9 @@
+import json
 import logging
-from os import environ
 from argparse import ArgumentParser
 from collections import deque
+from os import environ
+from pathlib import Path
 from queue import SimpleQueue
 from threading import Lock, Thread
 from time import monotonic, sleep, time
@@ -9,49 +11,43 @@ from uuid import uuid4
 
 import requests
 from flask import Flask, jsonify, request
-from werkzeug.serving import run_simple
+from werkzeug.serving import make_server
 
 app = Flask(__name__)
 FIREBASE_URL = "https://smart-study-clock-23-default-rtdb.asia-southeast1.firebasedatabase.app/sensor_logs.json"
 
 
-WEBHOOK = environ.get("DISCORD_WEBHOOK_URL", "")
+WEBHOOK = environ.get("DISCORD_WEBHOOK_URL", "").strip()
 LOW_TEMP_C = 18
 HIGH_TEMP_C = 30
-NODE_TIMEOUT_SECONDS = 60
 firebase_records = SimpleQueue()
 discord_readings = SimpleQueue()
 
 messages = SimpleQueue()
 alert_lock = Lock()
 active_alerts = set()
-last_seen = {}
 last_mode = {}
 
 
-def notify(category, event, device, detail):
-    messages.put(f"**{category}** · {event} ({device}) — {detail}")
-
-
-def check_alert(category, event, device, condition, detail):
+def check_alert(event, device, condition, detail):
     key = (device, event)
     if condition and key not in active_alerts:
         active_alerts.add(key)
-        notify(category, event, device, detail)
+        messages.put(detail)
     elif not condition:
         active_alerts.discard(key)
 
 
 def observe_detection(data):
     if "phone_seconds" in data:
-        check_alert("User Behavior", "PHONE_DETECTED", "Pi",
-                    data["phone_seconds"] == 0, "Phone countdown reached zero.")
+        check_alert("PHONE_DETECTED", "Pi",
+                    data["phone_seconds"] == 0, "📱 Phone detected! Get back to your study.")
     if "face_seconds" in data and isinstance(data.get("person"), bool):
         expired = data["face_seconds"] == 0
-        check_alert("User Behavior", "USER_ABSENT", "Pi",
-                    expired and not data["person"], "No person detected; face timer expired.")
-        check_alert("User Behavior", "SLEEP_DETECTED", "Pi",
-                    expired and data["person"], "Possible sleep: person present, face timer expired.")
+        check_alert("USER_ABSENT", "Pi",
+                    expired and not data["person"], "🪑 Your desk looks empty.")
+        check_alert("FACE_OUT_OF_VIEW", "Pi",
+                    expired and data["person"], "👀 I can't see your face! Make sure I can see you clearly.")
 
 
 def observe_mode(node, data):
@@ -64,50 +60,29 @@ def observe_mode(node, data):
     if last_mode.get(node) == mode:
         return
     last_mode[node] = mode
-    print(f"[Discord] ESP toggle {node} seq={data.get('seq', '?')} active={mode}", flush=True)
-    notify("System Status", "MODE_TOGGLE", node, f"System active: {mode}")
+    messages.put("🟢 Environment sensors enabled." if mode else "⚪ Environment sensors disabled.")
 
 
 def observe_esp(data):
     node = data["node_id"]
-    if (node, "NODE_OFFLINE") in active_alerts:
-        active_alerts.remove((node, "NODE_OFFLINE"))
-        notify("System Status", "NODE_RECOVERED", node, "Telemetry resumed.")
-    last_seen[node] = monotonic()
-
     observe_mode(node, data)
 
     light = data.get("light_status")
     if isinstance(light, str):
-        check_alert("Optimal Environment", "LOW_LIGHT", node,
-                    light.upper() in {"DARK", "LOW", "LOW_LIGHT", "DIM"}, f"Light: {light}")
+        check_alert("LOW_LIGHT", node,
+                    light.upper() in {"DARK", "LOW", "LOW_LIGHT", "DIM"}, "💡 Your desk looks a little dark.")
     sound = data.get("sound_status")
     if isinstance(sound, str):
-        check_alert("Optimal Environment", "HIGH_NOISE", node,
-                    sound.upper() in {"LOUD", "HIGH", "HIGH_NOISE", "NOISY"}, f"Sound: {sound}")
+        check_alert("HIGH_NOISE", node,
+                    sound.upper() in {"LOUD", "HIGH", "HIGH_NOISE", "NOISY"}, "🔊 It’s getting loud nearby.")
     temp = data.get("temperature")
     if type(temp) in (float, int):
-        check_alert("Optimal Environment", "HIGH_TEMP", node, temp >= HIGH_TEMP_C, f"{temp} °C")
-        check_alert("Optimal Environment", "LOW_TEMP", node, temp <= LOW_TEMP_C, f"{temp} °C")
+        check_alert("HIGH_TEMP", node, temp >= HIGH_TEMP_C, f"🌡️ It’s warm at your desk ({temp:g} °C).")
+        check_alert("LOW_TEMP", node, temp <= LOW_TEMP_C, f"🧣 It’s chilly at your desk ({temp:g} °C).")
 
 
-def check_offline(now):
-    with alert_lock:
-        for node, seen in last_seen.items():
-            if now - seen >= NODE_TIMEOUT_SECONDS:
-                check_alert("System Status", "NODE_OFFLINE", node, True,
-                            f"No telemetry for {NODE_TIMEOUT_SECONDS} seconds.")
-
-
-def monitor_nodes():
-    while True:
-        sleep(1)
-        check_offline(monotonic())
-
-
-def send_discord(session, message):
+def send_discord(session, message, *, shutting_down=False):
     if not WEBHOOK.startswith("https://discord.com/api/webhooks/"):
-        print("[Discord] Set DISCORD_WEBHOOK_URL to the full Discord webhook URL.", flush=True)
         return False
 
     try:
@@ -115,27 +90,17 @@ def send_discord(session, message):
             response = session.post(
                 WEBHOOK, params={"wait": "true"},
                 json={"content": message, "allowed_mentions": {"parse": []}},
-                timeout=(3, 10), allow_redirects=False,
+                timeout=(1, 3) if shutting_down else (3, 10), allow_redirects=False,
             )
             status = response.status_code
-            if status == 429:
+            if status == 429 and not shutting_down:
                 delay = max(0.5, float(response.json()["retry_after"]))
-                print(f"[Discord] Rate limited. Retrying in {delay:g}s.", flush=True)
                 sleep(delay)
                 continue
             if 200 <= status < 300:
-                print(f"[Discord] Sent: {message}", flush=True)
                 return True
-            hints = {
-                401: "Check the webhook token.",
-                403: "Check webhook and channel permissions.",
-                404: "Copy the current webhook URL from Discord.",
-            }
-            print(f"[Discord] HTTP {status}. {hints.get(status, 'Discord rejected the request.')}", flush=True)
             return False
-    except (requests.RequestException, ValueError, TypeError, KeyError) as error:
-        # Exception text can contain the webhook token. Log only its type.
-        print(f"[Discord] Delivery unconfirmed ({type(error).__name__}).", flush=True)
+    except (requests.RequestException, ValueError, TypeError, KeyError):
         return False
 
 
@@ -192,41 +157,69 @@ class ReadingPairs:
             return {"status": "queued"}, 200
 
 
-FIREBASE_AUTH_ENV = (
-    "FIREBASE_API_KEY",
-    "FIREBASE_GATEWAY_EMAIL",
-    "FIREBASE_GATEWAY_PASSWORD",
-)
+def firebase_credentials():
+    names = ("FIREBASE_API_KEY", "FIREBASE_GATEWAY_EMAIL", "FIREBASE_GATEWAY_PASSWORD")
+    path = Path.home() / ".config" / "smartstudyclock" / "firebase.json"
+    saved = json.loads(path.read_text()) if path.exists() else {}
+    values = tuple(environ.get(name, saved.get(name)) for name in names)
+    if all(value is None for value in values):
+        return None
+    if not all(values):
+        raise ValueError("Incomplete Firebase settings. Run setup-firebase.sh.")
+    return values
 
 
-def sign_in_firebase(session):
-    response = session.post(
+def firebase_sign_in(session, credentials):
+    api_key, email, password = credentials
+    reply = session.post(
         "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
-        params={"key": environ["FIREBASE_API_KEY"]},
-        json={
-            "email": environ["FIREBASE_GATEWAY_EMAIL"],
-            "password": environ["FIREBASE_GATEWAY_PASSWORD"],
-            "returnSecureToken": True,
-        },
+        params={"key": api_key},
+        json={"email": email, "password": password, "returnSecureToken": True},
         timeout=10,
-        allow_redirects=False,
     )
-    response.raise_for_status()
+    reply.raise_for_status()
+    data = reply.json()
+    return data["idToken"], monotonic() + max(0, int(data["expiresIn"]) - 60)
+
+
+def sign_in_error(response):
+    prefix = f"sign-in HTTP {response.status_code}"
     try:
-        payload = response.json()
-        token = payload["idToken"]
-        renew_at = monotonic() + max(0, int(payload["expiresIn"]) - 60)
-    except (KeyError, TypeError, ValueError):
-        raise requests.RequestException("Invalid Firebase sign-in response") from None
-    if not isinstance(token, str) or not token:
-        raise requests.RequestException("Missing Firebase ID token")
-    return token, renew_at
+        error = response.json()["error"]
+        codes = [item.get("reason") for item in error.get("details", []) if isinstance(item, dict)]
+        message = str(error.get("message", "")).split(" : ", 1)[0]
+        codes.append(message)
+        if message.startswith("API key not valid"):
+            codes.append("API_KEY_INVALID")
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return prefix
+    for code in codes:
+        if code in ("INVALID_LOGIN_CREDENTIALS", "INVALID_PASSWORD", "INVALID_EMAIL",
+                    "EMAIL_NOT_FOUND", "USER_DISABLED", "API_KEY_INVALID",
+                    "OPERATION_NOT_ALLOWED", "PASSWORD_LOGIN_DISABLED",
+                    "CONFIGURATION_NOT_FOUND", "TOO_MANY_ATTEMPTS_TRY_LATER",
+                    "API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED"):
+            return f"{prefix}: {code}"
+    return prefix
+
+
+def log_safe_fields(value):
+    if isinstance(value, list):
+        return [log_safe_fields(item) for item in value]
+    if isinstance(value, dict):
+        safe = {}
+        for key, item in value.items():
+            name = key.lower().replace("_", "").replace("-", "")
+            private = any(word in name for word in ("password", "apikey", "token", "secret", "webhook", "auth"))
+            safe[key] = "[redacted]" if private else log_safe_fields(item)
+        return safe
+    return value
 
 
 def upload_firebase():
+    token = None
+    expires = 0
     with requests.Session() as session:
-        id_token = None
-        renew_at = 0.0
         while True:
             record = firebase_records.get()
             # A stable key makes retries of this pair safe after a network timeout.
@@ -235,24 +228,35 @@ def upload_firebase():
             delay = 1
             while True:
                 try:
-                    if id_token is None or monotonic() >= renew_at:
-                        id_token, renew_at = sign_in_firebase(session)
+                    try:
+                        credentials = firebase_credentials()
+                    except (OSError, ValueError, AttributeError):
+                        print("[Firebase] Cannot read credentials. Retrying in 10s.", flush=True)
+                        sleep(10)
+                        continue
+                    if credentials and (not token or monotonic() >= expires):
+                        token, expires = firebase_sign_in(session, credentials)
                     response = session.put(
-                        url,
-                        params={"auth": id_token},
-                        json=record,
-                        timeout=10,
-                        allow_redirects=False,
+                        url, params={"auth": token} if token else None, json=record, timeout=10, allow_redirects=False
                     )
-                    if 200 <= response.status_code < 300:
-                        break
+                    reason = f"HTTP {response.status_code}"
                     if response.status_code == 401:
-                        id_token = None
-                    logging.warning("Firebase write failed with HTTP %d", response.status_code)
-                except requests.RequestException as error:
-                    # Exception URLs can contain credentials.
-                    status = error.response.status_code if error.response is not None else "unavailable"
-                    logging.warning("Firebase request failed with status %s", status)
+                        token = None
+                    if response.status_code == 200:
+                        saved = response.json()
+                        if (isinstance(saved, dict)
+                                and saved.get("timestamp") == record["timestamp"]
+                                and isinstance(saved.get("esp"), dict)
+                                and isinstance(saved.get("detection"), dict)):
+                            payload = json.dumps(log_safe_fields(saved), ensure_ascii=False)
+                            print(f"[Firebase] Uploaded /sensor_logs/{key}: {payload}", flush=True)
+                            break
+                        reason = "write confirmation missing from response"
+                except requests.HTTPError as error:
+                    reason = sign_in_error(error.response)
+                except (requests.RequestException, ValueError, KeyError) as error:
+                    reason = type(error).__name__
+                print(f"[Firebase] Upload failed ({reason}). Retrying in {delay}s.", flush=True)
                 sleep(delay)
                 delay = min(60, delay * 2)
 
@@ -283,6 +287,7 @@ def receive_data():
     if WEBHOOK:
         discord_readings.put((source, data))
     result, status = pairs.submit(source, data)
+    print(f"{source} ready", flush=True)
     return jsonify(result), status
 
 
@@ -290,23 +295,42 @@ if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("--test-discord", action="store_true",
                         help="Send one test message and exit.")
+    parser.add_argument("--button-off", action="store_true",
+                        help="Send the physical button OFF notification and exit.")
+    parser.add_argument("--test-firebase", action="store_true",
+                        help="Check Firebase sign-in and exit without writing sensor data.")
     args = parser.parse_args()
+    if args.test_firebase:
+        try:
+            credentials = firebase_credentials()
+            if not credentials:
+                raise SystemExit("[Firebase] Missing credentials. Run setup-firebase.sh.")
+            with requests.Session() as session:
+                firebase_sign_in(session, credentials)
+        except requests.HTTPError as error:
+            raise SystemExit("[Firebase] " + sign_in_error(error.response)) from None
+        except (requests.RequestException, OSError, ValueError, KeyError, AttributeError) as error:
+            raise SystemExit(f"[Firebase] Sign-in check failed ({type(error).__name__}).") from None
+        print("[Firebase] Sign-in successful.", flush=True)
+        raise SystemExit(0)
+    if args.button_off:
+        with requests.Session() as session:
+            sent = send_discord(session, "🌙 **Shutdown** · Your clock is off.",
+                                shutting_down=True)
+        raise SystemExit(0 if sent else 1)
     if args.test_discord:
         with requests.Session() as session:
-            sent = send_discord(session, "SmartStudyClock gateway test.")
+            sent = send_discord(session, "🔔 Test message received!")
         raise SystemExit(0 if sent else 1)
 
-    missing = [name for name in FIREBASE_AUTH_ENV if not environ.get(name)]
-    if missing:
-        parser.error("Set Firebase environment variables " + ", ".join(missing))
-
-    Thread(target=upload_firebase, daemon=True).start()
-    if WEBHOOK:
-        Thread(target=process_discord_readings, daemon=True).start()
-        print("[Discord] Alerts enabled.", flush=True)
-        Thread(target=send_messages, daemon=True).start()
-        Thread(target=monitor_nodes, daemon=True).start()
-    else:
-        print("[Discord] Set DISCORD_WEBHOOK_URL to enable alerts.", flush=True)
     logging.getLogger("werkzeug").disabled = True
-    run_simple("0.0.0.0", 5000, app, threaded=True)
+    with make_server("0.0.0.0", 5000, app, threaded=True) as server:
+        Thread(target=upload_firebase, daemon=True).start()
+        if WEBHOOK:
+            messages.put("👋 **Startup** · Your clock is ready.")
+            Thread(target=send_messages, daemon=True).start()
+            Thread(target=process_discord_readings, daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
