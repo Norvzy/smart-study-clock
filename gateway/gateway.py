@@ -192,8 +192,41 @@ class ReadingPairs:
             return {"status": "queued"}, 200
 
 
+FIREBASE_AUTH_ENV = (
+    "FIREBASE_API_KEY",
+    "FIREBASE_GATEWAY_EMAIL",
+    "FIREBASE_GATEWAY_PASSWORD",
+)
+
+
+def sign_in_firebase(session):
+    response = session.post(
+        "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
+        params={"key": environ["FIREBASE_API_KEY"]},
+        json={
+            "email": environ["FIREBASE_GATEWAY_EMAIL"],
+            "password": environ["FIREBASE_GATEWAY_PASSWORD"],
+            "returnSecureToken": True,
+        },
+        timeout=10,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+        token = payload["idToken"]
+        renew_at = monotonic() + max(0, int(payload["expiresIn"]) - 60)
+    except (KeyError, TypeError, ValueError):
+        raise requests.RequestException("Invalid Firebase sign-in response") from None
+    if not isinstance(token, str) or not token:
+        raise requests.RequestException("Missing Firebase ID token")
+    return token, renew_at
+
+
 def upload_firebase():
     with requests.Session() as session:
+        id_token = None
+        renew_at = 0.0
         while True:
             record = firebase_records.get()
             # A stable key makes retries of this pair safe after a network timeout.
@@ -202,11 +235,24 @@ def upload_firebase():
             delay = 1
             while True:
                 try:
-                    response = session.put(url, json=record, timeout=10)
+                    if id_token is None or monotonic() >= renew_at:
+                        id_token, renew_at = sign_in_firebase(session)
+                    response = session.put(
+                        url,
+                        params={"auth": id_token},
+                        json=record,
+                        timeout=10,
+                        allow_redirects=False,
+                    )
                     if 200 <= response.status_code < 300:
                         break
-                except requests.RequestException:
-                    pass
+                    if response.status_code == 401:
+                        id_token = None
+                    logging.warning("Firebase write failed with HTTP %d", response.status_code)
+                except requests.RequestException as error:
+                    # Exception URLs can contain credentials.
+                    status = error.response.status_code if error.response is not None else "unavailable"
+                    logging.warning("Firebase request failed with status %s", status)
                 sleep(delay)
                 delay = min(60, delay * 2)
 
@@ -249,6 +295,10 @@ if __name__ == "__main__":
         with requests.Session() as session:
             sent = send_discord(session, "SmartStudyClock gateway test.")
         raise SystemExit(0 if sent else 1)
+
+    missing = [name for name in FIREBASE_AUTH_ENV if not environ.get(name)]
+    if missing:
+        parser.error("Set Firebase environment variables " + ", ".join(missing))
 
     Thread(target=upload_firebase, daemon=True).start()
     if WEBHOOK:
