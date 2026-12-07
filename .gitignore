@@ -48,3 +48,15 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# ==========================================
+# Secrets & Environment Variables (สำคัญมาก)
+# ==========================================
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*firebase-adminsdk*.json
+secrets.h
+**/secrets.h
