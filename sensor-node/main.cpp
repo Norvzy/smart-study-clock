@@ -6,7 +6,6 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <deque>
-#include <math.h>
 #include "secrets.h"
 
 // ====================================
@@ -19,7 +18,7 @@ constexpr int INTERRUPT_PIN  = 27; // Push button connected to GND (active-LOW w
 constexpr int STATUS_LED_PIN = 2;  // Onboard or external status LED (HIGH = ACTIVE, LOW = PAUSED)
 
 constexpr float LIGHT_BRIGHT_RAW = 0.0f;
-constexpr float LIGHT_DARK_RAW   = 1500.0f;
+constexpr float LIGHT_DARK_RAW   = 4095.0f;
 constexpr float SOUND_QUIET_RAW  = 15.0f;
 constexpr float SOUND_LOUD_RAW   = 160.0f;
 
@@ -129,8 +128,8 @@ int readLightRaw() {
 
 float readBrightnessPercent(int lightRaw) {
     float darknessRatio = toPercent(static_cast<float>(lightRaw), LIGHT_BRIGHT_RAW, LIGHT_DARK_RAW) / 100.0f;
-    float curvedDarkness = powf(darknessRatio, 0.28f) * 100.0f;
-    return 100.0f - curvedDarkness;
+    float curvedDarkness = powf(darknessRatio, 0.8f) * 100.0f;
+    return constrain(100.0f - curvedDarkness, 0.0f, 100.0f);
 }
 
 const char* getLightStatus(float brightness) {
