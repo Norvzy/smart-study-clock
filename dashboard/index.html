@@ -5,132 +5,365 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Smart Study Clock</title>
     <style>
-      body { max-width: 700px; margin: 40px auto; padding: 0 18px; font: 18px Arial, sans-serif; background:#101827; color:#f8fafc; }
-      h1 { margin-bottom: 4px; } .sub { color:#a5b4cf; margin-top:0; } .live { color:#86efac; font-weight:bold; }
-      #alert { padding: 12px 16px; border-radius: 10px; margin-top: 18px; font-size: 0.95rem; font-weight: bold; background: #1e293b; color: #a5b4cf; }
-      #alert.good { background: rgba(22, 101, 52, 0.35); color: #86efac; border: 1px solid #166534; }
-      #alert.warn { background: rgba(153, 27, 27, 0.4); color: #fca5a5; border: 1px solid #991b1b; }
-      #cards { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin:20px 0 28px; }
-      .card { background:#1e293b; border-radius:12px; padding:18px; border: 1px solid transparent; transition: 0.2s; }
-      .card.danger { border-color: #ef4444; background: rgba(127, 29, 29, 0.25); }
-      .card small { color:#a5b4cf; } .number { font-size:2rem; font-weight:bold; margin:8px 0; }
-      #updated { color:#a5b4cf; font-size: 0.9rem; } @media(max-width:560px) { #cards { grid-template-columns:1fr; } }
+      body {
+        max-width: 780px;
+        margin: 40px auto;
+        padding: 0 18px;
+        font: 18px Arial, sans-serif;
+        background: #101827;
+        color: #f8fafc;
+      }
+      h1 {
+        margin-bottom: 4px;
+      }
+      h2 {
+        font-size: 1.05rem;
+        color: #cbd5e1;
+        margin: 24px 0 8px;
+      }
+      .sub {
+        color: #a5b4cf;
+        margin-top: 0;
+      }
+      .status-badge {
+        font-weight: bold;
+      }
+      .status-badge.live {
+        color: #86efac;
+      }
+      .status-badge.offline {
+        color: #fca5a5;
+      }
+      #alert {
+        padding: 12px 16px;
+        border-radius: 10px;
+        margin-top: 18px;
+        font-size: 0.95rem;
+        font-weight: bold;
+        background: #1e293b;
+        color: #a5b4cf;
+        border: 1px solid #334155;
+      }
+      #alert.good {
+        background: rgba(22, 101, 52, 0.35);
+        color: #86efac;
+        border: 1px solid #166534;
+      }
+      #alert.warn {
+        background: rgba(153, 27, 27, 0.4);
+        color: #fca5a5;
+        border: 1px solid #991b1b;
+      }
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 12px;
+        margin: 12px 0 20px;
+      }
+      .card {
+        background: #1e293b;
+        border-radius: 12px;
+        padding: 18px;
+        border: 1px solid transparent;
+        transition: 0.2s;
+      }
+      .card.danger {
+        border-color: #ef4444;
+        background: rgba(127, 29, 29, 0.25);
+      }
+      .card small {
+        color: #a5b4cf;
+        display: block;
+      }
+      .number {
+        font-size: 2rem;
+        font-weight: bold;
+        margin: 8px 0;
+      }
+      #updated {
+        color: #a5b4cf;
+        font-size: 0.9rem;
+        margin-top: 16px;
+      }
+      @media (max-width: 600px) {
+        .grid-3 {
+          grid-template-columns: 1fr;
+        }
+      }
     </style>
   </head>
   <body>
     <h1>Smart Study Clock</h1>
-    <p class="sub"><span class="live">● LIVE</span> <span id="node">Connecting…</span></p>
+    <p class="sub">
+      <span id="streamStatus" class="status-badge offline">● OFFLINE</span>
+    </p>
 
     <div id="alert">Checking study environment…</div>
 
-    <div id="cards">
-      <div class="card" id="lightCard"><small>Light</small><div class="number" id="light">—</div><small id="lightStatus">—</small></div>
-      <div class="card" id="soundCard"><small>Sound</small><div class="number" id="sound">—</div><small id="soundStatus">—</small></div>
-      <div class="card" id="tempCard"><small>Temperature</small><div class="number" id="temp">—</div><small>Room temperature</small></div>
+    <h2>Environment Sensors</h2>
+    <div class="grid-3">
+      <div class="card" id="lightCard">
+        <small>Light</small>
+        <div class="number" id="light">None</div>
+        <small id="lightStatus">None</small>
+      </div>
+      <div class="card" id="soundCard">
+        <small>Sound</small>
+        <div class="number" id="sound">None</div>
+        <small id="soundStatus">None</small>
+      </div>
+      <div class="card" id="tempCard">
+        <small>Temperature</small>
+        <div class="number" id="temp">None</div>
+        <small>Room temperature</small>
+      </div>
+    </div>
+
+    <h2>AI &amp; Proximity Detection</h2>
+    <div class="grid-3">
+      <div class="card" id="distanceCard">
+        <small>Distance</small>
+        <div class="number" id="distance">None</div>
+        <small>Ultrasonic sensor</small>
+      </div>
+      <div class="card" id="personCard">
+        <small>Person</small>
+        <div class="number" id="person">None</div>
+        <small id="faceInfo">Missing face countdown: None</small>
+      </div>
+      <div class="card" id="phoneCard">
+        <small>Phone</small>
+        <div class="number" id="phone">None</div>
+        <small id="phoneInfo">Alert countdown: None</small>
+      </div>
     </div>
 
     <p id="updated">Waiting for the first sensor log…</p>
 
     <script>
       const url = "https://smart-study-clock-23-default-rtdb.asia-southeast1.firebasedatabase.app/sensor_logs.json";
+      const STALE_AFTER_SECONDS = 10;
+      const COUNTDOWN_INITIAL_SECONDS = 10;
+
       let logs = {};
-      const show = (id, text) => document.getElementById(id).textContent = text;
-      const number = (x, suffix = "") => x != null && Number.isFinite(Number(x)) ? Number(x).toFixed(0) + suffix : "—";
+      let latestTimestampSec = 0;
+      let latestRecord = null;
 
-      function setByPath(root, path, value) {
-        const parts = path.split("/").filter(Boolean);
-        if (parts.length === 0) return value || {};
-        let cur = root;
-        for (let i = 0; i < parts.length - 1; i++) {
-          if (!cur[parts[i]] || typeof cur[parts[i]] !== "object") cur[parts[i]] = {};
-          cur = cur[parts[i]];
-        }
-        if (value === null) {
-          delete cur[parts[parts.length - 1]];
-        } else {
-          cur[parts[parts.length - 1]] = value;
-        }
-        return root;
+      const show = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      };
+
+      const formatNumber = (x, decimals = 0, suffix = "") =>
+        Number.isFinite(Number(x)) ? Number(x).toFixed(decimals) + suffix : "None";
+
+      function toSeconds(rawTs) {
+        const num = Number(rawTs);
+        if (!Number.isFinite(num) || num <= 0) return 0;
+        return num >= 1e12 ? Math.floor(num / 1000) : Math.floor(num);
       }
 
-      function collectRecords(node, list = []) {
-        if (!node || typeof node !== "object") return list;
-        if (node.esp && typeof node.esp === "object") {
-          list.push({ ...node.esp, timestamp: node.timestamp });
-          return list;
-        }
-        if ("brightness_percent" in node || "sound_percent" in node || "temperature" in node || "light_raw" in node) {
-          list.push(node);
-          return list;
-        }
-        for (const val of Object.values(node)) {
-          collectRecords(val, list);
-        }
-        return list;
+      function isSystemLive() {
+        const nowSec = Math.floor(Date.now() / 1000);
+        return latestTimestampSec > 0 && nowSec - latestTimestampSec <= STALE_AFTER_SECONDS;
       }
 
-      function timestampMillis(value) {
-        const timestamp = Number(value);
-        if (!Number.isFinite(timestamp)) return Number.NaN;
-        return timestamp < 1e12 ? timestamp * 1000 : timestamp;
-      }
-
-      function render() {
-        const records = collectRecords(logs);
-        const latest = records.sort((a, b) => (timestampMillis(b.timestamp) || 0) - (timestampMillis(a.timestamp) || 0))[0];
-        if (!latest) return;
-
-        show("node", "Node: " + (latest.node_id || "NODE_01"));
-        show("light", number(latest.brightness_percent, "%"));
-        show("sound", number(latest.sound_percent, "%"));
-        show("temp", latest.temperature != null && Number.isFinite(Number(latest.temperature)) ? Number(latest.temperature).toFixed(1) + "°C" : "—");
-        show("lightStatus", latest.light_status || "—");
-        show("soundStatus", latest.sound_status || "—");
-
-        const date = new Date(timestampMillis(latest.timestamp));
-        show("updated", "Last update: " + (Number.isNaN(date.valueOf()) ? latest.timestamp : date.toLocaleString()));
-
-        const isDark = latest.light_status === "DARK";
-        const isLoud = latest.sound_status === "LOUD";
-        document.getElementById("lightCard").classList.toggle("danger", isDark);
-        document.getElementById("soundCard").classList.toggle("danger", isLoud);
-
+      function updateAlertBanner(record) {
         const alertBox = document.getElementById("alert");
+        if (!alertBox) return;
+
+        if (!isSystemLive() || !record) {
+          alertBox.className = "";
+          alertBox.textContent = "System offline — no recent sensor data";
+          return;
+        }
+
+        const isDark = record.light_status === "DARK";
+        const isLoud = record.sound_status === "LOUD";
         const warnings = [];
         if (isDark) warnings.push("Light level is too low (DARK)");
         if (isLoud) warnings.push("Noise level is too high (LOUD)");
+        if (record._faceAlert) warnings.push("Missing face countdown finished");
+        if (record._phoneAlert) warnings.push("Phone detected — countdown finished");
 
         if (warnings.length > 0) {
           alertBox.className = "warn";
-          alertBox.textContent = "⚠️ Warning: " + warnings.join(" and ");
+          alertBox.textContent = "⚠️ Warning: " + warnings.join(" • ");
         } else {
           alertBox.className = "good";
           alertBox.textContent = "✓ Study environment is optimal";
         }
       }
 
+      function updateLiveStatus() {
+        const badge = document.getElementById("streamStatus");
+        const live = isSystemLive();
+
+        if (badge) {
+          badge.textContent = live ? "● LIVE" : "● OFFLINE";
+          badge.classList.toggle("live", live);
+          badge.classList.toggle("offline", !live);
+        }
+
+        updateAlertBanner(latestRecord);
+      }
+
+      function setByPath(root, path, value) {
+        const parts = path.split("/").filter(Boolean);
+        if (parts.length === 0) return value && typeof value === "object" ? value : {};
+        let cur = root;
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!cur[parts[i]] || typeof cur[parts[i]] !== "object") cur[parts[i]] = {};
+          cur = cur[parts[i]];
+        }
+        const lastKey = parts[parts.length - 1];
+        if (value === null) {
+          delete cur[lastKey];
+        } else {
+          cur[lastKey] = value;
+        }
+        return root;
+      }
+
+      function applyPatch(root, path, value) {
+        if (!value || typeof value !== "object") return root;
+        if (!path || path === "/") {
+          Object.assign(root, value);
+          return root;
+        }
+        const parts = path.split("/").filter(Boolean);
+        let cur = root;
+        for (const p of parts) {
+          if (!cur[p] || typeof cur[p] !== "object") cur[p] = {};
+          cur = cur[p];
+        }
+        Object.assign(cur, value);
+        return root;
+      }
+
+      function collectRecords(node, list = []) {
+        if (!node || typeof node !== "object") return list;
+
+        if (node.esp && typeof node.esp === "object") {
+          const ts = Number(node.timestamp ?? node.esp_received_at ?? node.detection_received_at ?? 0);
+          list.push({
+            ...node.esp,
+            detection: node.detection && typeof node.detection === "object" ? node.detection : {},
+            timestamp: Number.isFinite(ts) ? ts : 0,
+            updated_by: node.updated_by || "esp"
+          });
+          return list;
+        }
+
+        if (
+          "brightness_percent" in node ||
+          "sound_percent" in node ||
+          "temperature" in node ||
+          "light_raw" in node
+        ) {
+          const ts = Number(node.timestamp ?? 0);
+          list.push({
+            ...node,
+            detection: node.detection && typeof node.detection === "object" ? node.detection : {},
+            timestamp: Number.isFinite(ts) ? ts : 0
+          });
+          return list;
+        }
+
+        for (const val of Object.values(node)) {
+          collectRecords(val, list);
+        }
+        return list;
+      }
+
+      function isCountingDown(isTriggered, rawSec) {
+        const sec = Number(rawSec);
+        return isTriggered && Number.isFinite(sec) && sec >= 0 && sec <= COUNTDOWN_INITIAL_SECONDS;
+      }
+
+      function getCountdownText(labelPrefix, isTriggered, rawSec) {
+        return labelPrefix + ": " + (isCountingDown(isTriggered, rawSec) ? Number(rawSec) + "s" : "None");
+      }
+
+      function render() {
+        const records = collectRecords(logs);
+        const latest = records.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))[0];
+        latestRecord = latest || null;
+
+        if (!latest) {
+          latestTimestampSec = 0;
+          updateLiveStatus();
+          return;
+        }
+
+        latestTimestampSec = toSeconds(latest.timestamp);
+
+        const det = latest.detection || {};
+        const hasPerson = Boolean(det.person);
+        const hasFace = det.face !== undefined ? Boolean(det.face) : hasPerson;
+        const hasPhone = Boolean(det.phone);
+        const phoneSec = Number(det.phone_seconds);
+        const faceSec = Number(det.face_seconds);
+
+        const isFaceCounting = isCountingDown(!hasFace, faceSec);
+        const isPhoneCounting = isCountingDown(hasPhone, phoneSec);
+
+        const isFaceAlert = !hasFace && Number.isFinite(faceSec) && faceSec === 0;
+        const isPhoneAlert = hasPhone && Number.isFinite(phoneSec) && phoneSec === 0;
+        latest._faceAlert = isFaceAlert;
+        latest._phoneAlert = isPhoneAlert;
+
+        show("light", formatNumber(latest.brightness_percent, 0, "%"));
+        show("sound", formatNumber(latest.sound_percent, 0, "%"));
+        show("temp", formatNumber(latest.temperature, 1, "°C"));
+        show("lightStatus", latest.light_status || "None");
+        show("soundStatus", latest.sound_status || "None");
+
+        show("distance", formatNumber(det.distance_cm, 1, " cm"));
+        show("person", hasPerson && !isFaceCounting ? "Present" : "Absent");
+        show("faceInfo", getCountdownText("Missing face countdown", !hasFace, faceSec));
+        show("phone", hasPhone || isPhoneCounting ? "Detected" : "Clear");
+        show("phoneInfo", getCountdownText("Alert countdown", hasPhone, phoneSec));
+
+        const rawTs = Number(latest.timestamp);
+        if (Number.isFinite(rawTs) && rawTs > 0) {
+          const date = new Date(rawTs < 1e12 ? rawTs * 1000 : rawTs);
+          show(
+            "updated",
+            "Last update: " + (Number.isNaN(date.valueOf()) ? rawTs : date.toLocaleString())
+          );
+        } else {
+          show("updated", "Last update: None");
+        }
+
+        const isDark = latest.light_status === "DARK";
+        const isLoud = latest.sound_status === "LOUD";
+        document.getElementById("lightCard").classList.toggle("danger", isDark);
+        document.getElementById("soundCard").classList.toggle("danger", isLoud);
+        document.getElementById("personCard").classList.toggle("danger", isFaceAlert);
+        document.getElementById("phoneCard").classList.toggle("danger", isPhoneAlert);
+
+        updateLiveStatus();
+      }
+
+      setInterval(updateLiveStatus, 1000);
+
       const stream = new EventSource(url);
-      stream.addEventListener("put", event => {
+      stream.addEventListener("put", (event) => {
         const payload = JSON.parse(event.data);
         logs = setByPath(logs, payload.path || "/", payload.data);
         render();
       });
-      stream.addEventListener("patch", event => {
+      stream.addEventListener("patch", (event) => {
         const payload = JSON.parse(event.data);
-        if (!payload.path || payload.path === "/") {
-          Object.assign(logs, payload.data || {});
-        } else {
-          const parts = payload.path.split("/").filter(Boolean);
-          let cur = logs;
-          for (const p of parts) {
-            if (!cur[p] || typeof cur[p] !== "object") cur[p] = {};
-            cur = cur[p];
-          }
-          Object.assign(cur, payload.data || {});
-        }
+        logs = applyPatch(logs, payload.path || "/", payload.data);
         render();
       });
-      stream.onerror = () => show("updated", "Connection interrupted — retrying automatically…");
+      stream.onerror = () => {
+        latestTimestampSec = 0;
+        updateLiveStatus();
+        show("updated", "Connection interrupted — retrying automatically…");
+      };
     </script>
   </body>
 </html>
