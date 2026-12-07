@@ -18,10 +18,7 @@ app = Flask(__name__)
 FIREBASE_URL = "https://smart-study-clock-23-default-rtdb.asia-southeast1.firebasedatabase.app/sensor_logs.json"
 
 
-<<<<<<< HEAD
-=======
 SHUTDOWN_FLUSH_SECONDS = 15
->>>>>>> 3bf741d (Track study sessions on Raspberry Pi)
 WEBHOOK = environ.get("DISCORD_WEBHOOK_URL", "").strip()
 LOW_TEMP_C = 18
 HIGH_TEMP_C = 30
