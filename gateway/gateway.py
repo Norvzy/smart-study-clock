@@ -5,7 +5,8 @@ from collections import deque
 from os import environ
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Lock, Thread
+from signal import SIGTERM, signal
+from threading import Event, Lock, Thread
 from time import monotonic, sleep, time
 from uuid import uuid4
 
@@ -17,6 +18,10 @@ app = Flask(__name__)
 FIREBASE_URL = "https://smart-study-clock-23-default-rtdb.asia-southeast1.firebasedatabase.app/sensor_logs.json"
 
 
+<<<<<<< HEAD
+=======
+SHUTDOWN_FLUSH_SECONDS = 15
+>>>>>>> 3bf741d (Track study sessions on Raspberry Pi)
 WEBHOOK = environ.get("DISCORD_WEBHOOK_URL", "").strip()
 LOW_TEMP_C = 18
 HIGH_TEMP_C = 30
@@ -121,16 +126,88 @@ def identify_source(data, header):
     return None
 
 
+class StudySessions:
+    """Track a Pi runtime session from the detector reports received by the Gateway."""
+
+    def __init__(self):
+        self.active = {}
+
+    def start(self):
+        if self.active:
+            return
+        session = {
+            "id": uuid4().hex,
+            "node_id": "Pi",
+            "started_at": int(time() * 1000),
+            "ended_at": None,
+            "face_missing": 0,
+            "phone_detected": 0,
+            "alerts": set(),
+        }
+        self.active[session["id"]] = session
+        self.publish(session)
+
+    def submit(self, source, data):
+        if source != "detection":
+            return
+
+        for session in self.active.values():
+            changed = False
+            for name, flag, value, countdown in (
+                ("face_missing", "face", False, "face_seconds"),
+                ("phone_detected", "phone", True, "phone_seconds"),
+            ):
+                seconds = data.get(countdown)
+                if not isinstance(data.get(flag), bool) or type(seconds) not in (int, float):
+                    continue
+                if data[flag] is value and seconds == 0:
+                    if name not in session["alerts"]:
+                        session["alerts"].add(name)
+                        session[name] += 1
+                        changed = True
+                else:
+                    session["alerts"].discard(name)
+            if changed:
+                self.publish(session)
+
+    def close_all(self):
+        ended_at = int(time() * 1000)
+        for session in self.active.values():
+            session["ended_at"] = ended_at
+            self.publish(session)
+        self.active.clear()
+
+    @staticmethod
+    def publish(session):
+        # Keep the queued snapshot independent from future counter updates.
+        summary = {key: value for key, value in session.items() if key != "alerts"}
+        firebase_records.put({"timestamp": int(time() * 1000), "study_session": summary})
+
+
 class ReadingPairs:
     """Consume ESP messages in arrival order and use the latest unused Pi reading."""
 
     def __init__(self):
         self.esp = deque()
         self.detection = None
+        self.study_sessions = StudySessions()
         self.lock = Lock()
+        self.shutdown_saved = None
+
+    def finish_study_sessions(self):
+        with self.lock:
+            if self.shutdown_saved is None:
+                self.study_sessions.close_all()
+                self.shutdown_saved = Event()
+                firebase_records.put(self.shutdown_saved)
+            saved = self.shutdown_saved
+        return saved.wait(SHUTDOWN_FLUSH_SECONDS)
 
     def submit(self, source, data):
         with self.lock:
+            if self.shutdown_saved is not None:
+                return {"status": "shutting_down"}, 503
+            self.study_sessions.submit(source, data)
             reading = (data, int(time()))
             if source == "esp":
                 self.esp.append(reading)
@@ -216,14 +293,26 @@ def log_safe_fields(value):
     return value
 
 
+def without_null_fields(value):
+    if isinstance(value, dict):
+        return {key: without_null_fields(item) for key, item in value.items() if item is not None}
+    return value
+
+
 def upload_firebase():
     token = None
     expires = 0
     with requests.Session() as session:
         while True:
             record = firebase_records.get()
+            if isinstance(record, Event):
+                record.set()
+                continue
             # A stable key makes retries of this pair safe after a network timeout.
-            key = f"{record['timestamp']}-{uuid4().hex}"
+            if "study_session" in record:
+                key = "session-" + record["study_session"]["id"]
+            else:
+                key = f"{record['timestamp']}-{uuid4().hex}"
             url = f"{FIREBASE_URL.removesuffix('.json')}/{key}.json"
             delay = 1
             while True:
@@ -244,10 +333,7 @@ def upload_firebase():
                         token = None
                     if response.status_code == 200:
                         saved = response.json()
-                        if (isinstance(saved, dict)
-                                and saved.get("timestamp") == record["timestamp"]
-                                and isinstance(saved.get("esp"), dict)
-                                and isinstance(saved.get("detection"), dict)):
+                        if without_null_fields(saved) == without_null_fields(record):
                             payload = json.dumps(log_safe_fields(saved), ensure_ascii=False)
                             print(f"[Firebase] Uploaded /sensor_logs/{key}: {payload}", flush=True)
                             break
@@ -274,6 +360,20 @@ def process_discord_readings():
 pairs = ReadingPairs()
 
 
+@app.post("/internal/finish-study-sessions")
+def finish_study_sessions():
+    if request.remote_addr != "127.0.0.1":
+        return jsonify(status="forbidden"), 403
+    if request.get_json(silent=True) != {"action": "shutdown"}:
+        return jsonify(status="invalid_request"), 400
+    saved = pairs.finish_study_sessions()
+    return jsonify(status="saved" if saved else "pending"), 200 if saved else 503
+
+
+def stop_gateway(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 @app.route("/data", methods=["POST"])
 def receive_data():
     data = request.get_json(silent=True)
@@ -296,7 +396,7 @@ if __name__ == "__main__":
     parser.add_argument("--test-discord", action="store_true",
                         help="Send one test message and exit.")
     parser.add_argument("--button-off", action="store_true",
-                        help="Send the physical button OFF notification and exit.")
+                        help="Save active study sessions, send the button OFF notification, and exit.")
     parser.add_argument("--test-firebase", action="store_true",
                         help="Check Firebase sign-in and exit without writing sensor data.")
     args = parser.parse_args()
@@ -314,10 +414,19 @@ if __name__ == "__main__":
         print("[Firebase] Sign-in successful.", flush=True)
         raise SystemExit(0)
     if args.button_off:
+        try:
+            response = requests.post(
+                "http://127.0.0.1:5000/internal/finish-study-sessions",
+                json={"action": "shutdown"},
+                timeout=SHUTDOWN_FLUSH_SECONDS + 2,
+            )
+            response.raise_for_status()
+        except requests.RequestException:
+            raise SystemExit("Could not confirm that the Gateway saved study sessions.")
         with requests.Session() as session:
-            sent = send_discord(session, "🌙 **Shutdown** · Your clock is off.",
-                                shutting_down=True)
-        raise SystemExit(0 if sent else 1)
+            send_discord(session, "🌙 **Shutdown** · Your clock is off.",
+                         shutting_down=True)
+        raise SystemExit(0)
     if args.test_discord:
         with requests.Session() as session:
             sent = send_discord(session, "🔔 Test message received!")
@@ -330,7 +439,10 @@ if __name__ == "__main__":
             messages.put("👋 **Startup** · Your clock is ready.")
             Thread(target=send_messages, daemon=True).start()
             Thread(target=process_discord_readings, daemon=True).start()
+        signal(SIGTERM, stop_gateway)
         try:
+            pairs.study_sessions.start()
             server.serve_forever()
         except KeyboardInterrupt:
-            pass
+            if not pairs.finish_study_sessions():
+                raise SystemExit("Timed out waiting for Firebase to save study sessions.")

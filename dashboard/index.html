@@ -85,6 +85,11 @@
         font-size: 0.9rem;
         margin-top: 16px;
       }
+      section { margin-top: 24px; }
+      .table-wrap { overflow-x: auto; }
+      table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
+      th, td { padding: 8px; border-bottom: 1px solid #475569; white-space: nowrap; }
+      .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
       @media (max-width: 600px) {
         .grid-3 {
           grid-template-columns: 1fr;
@@ -98,64 +103,83 @@
       <span id="streamStatus" class="status-badge offline">● OFFLINE</span>
     </p>
 
-    <div id="alert">Checking study environment…</div>
+    <div id="liveReadings">
+      <div id="alert">Checking study environment…</div>
 
-    <h2>Environment Sensors</h2>
-    <div class="grid-3">
-      <div class="card" id="lightCard">
-        <small>Light</small>
-        <div class="number" id="light">None</div>
-        <small id="lightStatus">None</small>
+      <h2>Environment Sensors</h2>
+      <div class="grid-3">
+        <div class="card" id="lightCard">
+          <small>Light</small>
+          <div class="number" id="light">None</div>
+          <small id="lightStatus">None</small>
+        </div>
+        <div class="card" id="soundCard">
+          <small>Sound</small>
+          <div class="number" id="sound">None</div>
+          <small id="soundStatus">None</small>
+        </div>
+        <div class="card" id="tempCard">
+          <small>Temperature</small>
+          <div class="number" id="temp">None</div>
+          <small>Room temperature</small>
+        </div>
       </div>
-      <div class="card" id="soundCard">
-        <small>Sound</small>
-        <div class="number" id="sound">None</div>
-        <small id="soundStatus">None</small>
+
+      <h2>AI &amp; Proximity Detection</h2>
+      <p class="sub" id="aiStatus">Waiting for detection data…</p>
+      <div class="grid-3">
+        <div class="card" id="distanceCard">
+          <small>Distance</small>
+          <div class="number" id="distance">None</div>
+          <small>Ultrasonic sensor</small>
+        </div>
+        <div class="card" id="personCard">
+          <small>Person</small>
+          <div class="number" id="person">None</div>
+          <small id="faceInfo">Missing face countdown: None</small>
+        </div>
+        <div class="card" id="phoneCard">
+          <small>Phone</small>
+          <div class="number" id="phone">None</div>
+          <small id="phoneInfo">Alert countdown: None</small>
+        </div>
       </div>
-      <div class="card" id="tempCard">
-        <small>Temperature</small>
-        <div class="number" id="temp">None</div>
-        <small>Room temperature</small>
-      </div>
+
+      <p id="updated">Waiting for the first sensor log…</p>
     </div>
 
-    <h2>AI &amp; Proximity Detection</h2>
-    <div class="grid-3">
-      <div class="card" id="distanceCard">
-        <small>Distance</small>
-        <div class="number" id="distance">None</div>
-        <small>Ultrasonic sensor</small>
+    <section class="card" aria-labelledby="historyTitle">
+      <h2 id="historyTitle">Study Sessions</h2>
+      <p id="historySummary" class="sub">Waiting for cloud records…</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="historyTitle">
+        <table>
+          <caption class="sr-only">Latest 20 study sessions</caption>
+          <thead><tr><th>Started</th><th>Ended</th><th>Duration</th><th>Face Missing</th><th>Phone Detected</th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
       </div>
-      <div class="card" id="personCard">
-        <small>Person</small>
-        <div class="number" id="person">None</div>
-        <small id="faceInfo">Missing face countdown: None</small>
-      </div>
-      <div class="card" id="phoneCard">
-        <small>Phone</small>
-        <div class="number" id="phone">None</div>
-        <small id="phoneInfo">Alert countdown: None</small>
-      </div>
-    </div>
-
-    <p id="updated">Waiting for the first sensor log…</p>
+    </section>
 
     <script>
       const url = "https://smart-study-clock-23-default-rtdb.asia-southeast1.firebasedatabase.app/sensor_logs.json";
       const STALE_AFTER_SECONDS = 10;
-      const COUNTDOWN_INITIAL_SECONDS = 10;
+      const SESSION_LIMIT = 20;
+      let streamConnected = false;
 
       let logs = {};
       let latestTimestampSec = 0;
       let latestRecord = null;
+      let studyModeOff = false;
 
       const show = (id, text) => {
         const el = document.getElementById(id);
-        if (el) el.textContent = text;
+        if (el && el.textContent !== text) el.textContent = text;
       };
 
+      const isNumber = (x) =>
+        (typeof x === "number" || (typeof x === "string" && x.trim() !== "")) && Number.isFinite(Number(x));
       const formatNumber = (x, decimals = 0, suffix = "") =>
-        Number.isFinite(Number(x)) ? Number(x).toFixed(decimals) + suffix : "None";
+        isNumber(x) ? Number(x).toFixed(decimals) + suffix : "—";
 
       function toSeconds(rawTs) {
         const num = Number(rawTs);
@@ -165,10 +189,10 @@
 
       function isSystemLive() {
         const nowSec = Math.floor(Date.now() / 1000);
-        return latestTimestampSec > 0 && nowSec - latestTimestampSec <= STALE_AFTER_SECONDS;
+        return streamConnected && latestTimestampSec > 0 && Math.abs(nowSec - latestTimestampSec) <= STALE_AFTER_SECONDS;
       }
 
-      function updateAlertBanner(record) {
+      function updateAlertBanner(record, aiLive) {
         const alertBox = document.getElementById("alert");
         if (!alertBox) return;
 
@@ -183,29 +207,49 @@
         const warnings = [];
         if (isDark) warnings.push("Light level is too low (DARK)");
         if (isLoud) warnings.push("Noise level is too high (LOUD)");
-        if (record._faceAlert) warnings.push("Missing face countdown finished");
-        if (record._phoneAlert) warnings.push("Phone detected — countdown finished");
+        if (aiLive && record.detection.face === false && Number(record.detection.face_seconds) === 0 && isNumber(record.detection.face_seconds)) warnings.push("Missing face countdown finished");
+        if (aiLive && record.detection.phone === true && Number(record.detection.phone_seconds) === 0 && isNumber(record.detection.phone_seconds)) warnings.push("Phone detected — countdown finished");
 
         if (warnings.length > 0) {
           alertBox.className = "warn";
           alertBox.textContent = "⚠️ Warning: " + warnings.join(" • ");
         } else {
           alertBox.className = "good";
-          alertBox.textContent = "✓ Study environment is optimal";
+          alertBox.textContent = "No active alerts in the available readings";
         }
       }
 
       function updateLiveStatus() {
         const badge = document.getElementById("streamStatus");
-        const live = isSystemLive();
+        const live = !studyModeOff && isSystemLive();
+        document.getElementById("liveReadings").hidden = studyModeOff;
 
         if (badge) {
-          badge.textContent = live ? "● LIVE" : "● OFFLINE";
+          badge.textContent = studyModeOff ? "● SESSION CLOSED" :
+            live ? "● LIVE" : "● OFFLINE";
           badge.classList.toggle("live", live);
           badge.classList.toggle("offline", !live);
         }
 
-        updateAlertBanner(latestRecord);
+        const stamp = latestRecord?.detectionTime;
+        const aiLive = live && stamp > 0 &&
+          Math.abs(Date.now() / 1000 - stamp) <= STALE_AFTER_SECONDS;
+        const det = aiLive ? latestRecord.detection : {};
+        show("aiStatus", aiLive ? "AI data is current" : "AI unavailable · no recent detection data");
+        show("distance", formatNumber(det.distance_cm, 1, " cm"));
+        show("person", booleanLabel(det.person, "Present", "Absent"));
+        show("phone", booleanLabel(det.phone, "Detected", "Clear"));
+        show("faceInfo", "Missing face countdown: " +
+          (det.face === false ? formatNumber(det.face_seconds, 0, " s") : "—"));
+        show("phoneInfo", "Alert countdown: " +
+          (det.phone === true ? formatNumber(det.phone_seconds, 0, " s") : "—"));
+        for (const [card, active, seconds] of [
+          ["personCard", det.face === false, det.face_seconds],
+          ["phoneCard", det.phone === true, det.phone_seconds],
+        ]) {
+          document.getElementById(card).classList.toggle("danger", active && isNumber(seconds) && Number(seconds) === 0);
+        }
+        updateAlertBanner(latestRecord, aiLive);
       }
 
       function setByPath(root, path, value) {
@@ -226,18 +270,9 @@
       }
 
       function applyPatch(root, path, value) {
-        if (!value || typeof value !== "object") return root;
-        if (!path || path === "/") {
-          Object.assign(root, value);
-          return root;
+        for (const [key, entry] of Object.entries(value ?? {})) {
+          root = setByPath(root, path + "/" + key, entry);
         }
-        const parts = path.split("/").filter(Boolean);
-        let cur = root;
-        for (const p of parts) {
-          if (!cur[p] || typeof cur[p] !== "object") cur[p] = {};
-          cur = cur[p];
-        }
-        Object.assign(cur, value);
         return root;
       }
 
@@ -250,7 +285,8 @@
             ...node.esp,
             detection: node.detection && typeof node.detection === "object" ? node.detection : {},
             timestamp: Number.isFinite(ts) ? ts : 0,
-            updated_by: node.updated_by || "esp"
+            detectionTime: toSeconds(node.detection_received_at ??
+              (Object.keys(node.detection ?? {}).length ? ts : 0))
           });
           return list;
         }
@@ -265,7 +301,9 @@
           list.push({
             ...node,
             detection: node.detection && typeof node.detection === "object" ? node.detection : {},
-            timestamp: Number.isFinite(ts) ? ts : 0
+            timestamp: Number.isFinite(ts) ? ts : 0,
+            detectionTime: toSeconds(node.detection_received_at ??
+              (Object.keys(node.detection ?? {}).length ? ts : 0))
           });
           return list;
         }
@@ -276,79 +314,80 @@
         return list;
       }
 
-      function isCountingDown(isTriggered, rawSec) {
-        const sec = Number(rawSec);
-        return isTriggered && Number.isFinite(sec) && sec >= 0 && sec <= COUNTDOWN_INITIAL_SECONDS;
+      function booleanLabel(value, yes, no) {
+        return value === true ? yes : value === false ? no : "—";
       }
 
-      function getCountdownText(labelPrefix, isTriggered, rawSec) {
-        return labelPrefix + ": " + (isCountingDown(isTriggered, rawSec) ? Number(rawSec) + "s" : "None");
+      function formatDate(timestamp) {
+        return new Date(timestamp).toLocaleString();
+      }
+
+      function sessionDuration(start, end) {
+        const total = Math.max(0, Math.floor((end - start) / 1000));
+        return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
+          .map((part) => String(part).padStart(2, "0")).join(":");
+      }
+
+      function renderSessions() {
+        const rows = Object.values(logs)
+          .map((record) => record?.study_session)
+          .filter((session) => session && Number.isFinite(session.started_at))
+          .sort((a, b) => b.started_at - a.started_at)
+          .slice(0, SESSION_LIMIT);
+        studyModeOff = Boolean(rows[0]?.ended_at);
+        const table = document.getElementById("history");
+        show("historySummary", rows.length
+          ? "Counts update while the Pi Gateway is running and are saved when the session ends."
+          : "Start the Gateway on the Raspberry Pi to begin a session.");
+        const signature = JSON.stringify(rows);
+        if (table.dataset.sessions === signature) return;
+        table.dataset.sessions = signature;
+        table.replaceChildren(...rows.map((session) => {
+          const row = document.createElement("tr");
+          for (const value of [
+            formatDate(session.started_at),
+            session.ended_at ? formatDate(session.ended_at) : "Open",
+            session.ended_at ? sessionDuration(session.started_at, session.ended_at) : "—",
+            session.face_missing,
+            session.phone_detected,
+          ]) {
+            row.insertCell().textContent = value;
+          }
+          return row;
+        }));
       }
 
       function render() {
-        const records = collectRecords(logs);
-        const latest = records.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))[0];
-        latestRecord = latest || null;
+        const records = collectRecords(logs).sort((a, b) => toSeconds(b.timestamp) - toSeconds(a.timestamp));
+        const latest = records[0];
+        latestRecord = latest ?? null;
+        latestTimestampSec = toSeconds(latest?.timestamp);
 
-        if (!latest) {
-          latestTimestampSec = 0;
-          updateLiveStatus();
-          return;
-        }
+        show("light", formatNumber(latest?.brightness_percent, 0, "%"));
+        show("sound", formatNumber(latest?.sound_percent, 0, "%"));
+        show("temp", formatNumber(latest?.temperature, 1, " °C"));
+        show("lightStatus", latest?.light_status ?? "—");
+        show("soundStatus", latest?.sound_status ?? "—");
+        show("updated", latestTimestampSec
+          ? "Last update: " + new Date(latestTimestampSec * 1000).toLocaleString()
+          : "Waiting for the first sensor log…");
+        document.getElementById("lightCard").classList.toggle("danger", latest?.light_status === "DARK");
+        document.getElementById("soundCard").classList.toggle("danger", latest?.sound_status === "LOUD");
 
-        latestTimestampSec = toSeconds(latest.timestamp);
-
-        const det = latest.detection || {};
-        const hasPerson = Boolean(det.person);
-        const hasFace = det.face !== undefined ? Boolean(det.face) : hasPerson;
-        const hasPhone = Boolean(det.phone);
-        const phoneSec = Number(det.phone_seconds);
-        const faceSec = Number(det.face_seconds);
-
-        const isFaceCounting = isCountingDown(!hasFace, faceSec);
-        const isPhoneCounting = isCountingDown(hasPhone, phoneSec);
-
-        const isFaceAlert = !hasFace && Number.isFinite(faceSec) && faceSec === 0;
-        const isPhoneAlert = hasPhone && Number.isFinite(phoneSec) && phoneSec === 0;
-        latest._faceAlert = isFaceAlert;
-        latest._phoneAlert = isPhoneAlert;
-
-        show("light", formatNumber(latest.brightness_percent, 0, "%"));
-        show("sound", formatNumber(latest.sound_percent, 0, "%"));
-        show("temp", formatNumber(latest.temperature, 1, "°C"));
-        show("lightStatus", latest.light_status || "None");
-        show("soundStatus", latest.sound_status || "None");
-
-        show("distance", formatNumber(det.distance_cm, 1, " cm"));
-        show("person", hasPerson && !isFaceCounting ? "Present" : "Absent");
-        show("faceInfo", getCountdownText("Missing face countdown", !hasFace, faceSec));
-        show("phone", hasPhone || isPhoneCounting ? "Detected" : "Clear");
-        show("phoneInfo", getCountdownText("Alert countdown", hasPhone, phoneSec));
-
-        const rawTs = Number(latest.timestamp);
-        if (Number.isFinite(rawTs) && rawTs > 0) {
-          const date = new Date(rawTs < 1e12 ? rawTs * 1000 : rawTs);
-          show(
-            "updated",
-            "Last update: " + (Number.isNaN(date.valueOf()) ? rawTs : date.toLocaleString())
-          );
-        } else {
-          show("updated", "Last update: None");
-        }
-
-        const isDark = latest.light_status === "DARK";
-        const isLoud = latest.sound_status === "LOUD";
-        document.getElementById("lightCard").classList.toggle("danger", isDark);
-        document.getElementById("soundCard").classList.toggle("danger", isLoud);
-        document.getElementById("personCard").classList.toggle("danger", isFaceAlert);
-        document.getElementById("phoneCard").classList.toggle("danger", isPhoneAlert);
-
+        renderSessions();
         updateLiveStatus();
       }
 
       setInterval(updateLiveStatus, 1000);
 
       const stream = new EventSource(url);
+      stream.onopen = () => { streamConnected = true; };
+      stream.addEventListener("cancel", () => {
+        streamConnected = false;
+        stream.close();
+        updateLiveStatus();
+        show("updated", "Cloud read access denied");
+      });
       stream.addEventListener("put", (event) => {
         const payload = JSON.parse(event.data);
         logs = setByPath(logs, payload.path || "/", payload.data);
@@ -360,7 +399,7 @@
         render();
       });
       stream.onerror = () => {
-        latestTimestampSec = 0;
+        streamConnected = false;
         updateLiveStatus();
         show("updated", "Connection interrupted — retrying automatically…");
       };
