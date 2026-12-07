@@ -1,10 +1,12 @@
+import fcntl
+from contextlib import ExitStack
 from collections import deque
 from math import ceil
-from os import environ
+from os import environ, getpid
 from pathlib import Path
 from threading import Condition, Event, Thread
 
-from time import monotonic
+from time import monotonic, sleep
 
 import requests
 import cv2
@@ -89,6 +91,46 @@ def upload_latest(pending, stop):
                 print(f"[Gateway] Upload failed: {error}", flush=True)
 
 
+def open_gpio():
+    for attempt in range(6):
+        with ExitStack() as pins:
+            target = "servo GPIO17"
+            try:
+                servo = pins.enter_context(AngularServo(
+                    17, min_angle=0, max_angle=SERVO_TRAVEL, initial_angle=None
+                ))
+                target = "ultrasonic GPIO23/24"
+                sensor = pins.enter_context(DistanceSensor(
+                    trigger=23, echo=24, max_distance=4.0, partial=True
+                ))
+            except Exception as error:
+                if "gpio busy" not in str(error).lower():
+                    raise
+                if attempt == 5:
+                    raise SystemExit(f"{target} is still busy. Check for another running hardware program.") from None
+                if attempt == 0:
+                    print(f"{target} is busy. Waiting up to 5 seconds for release.", flush=True)
+            else:
+                return pins.pop_all(), servo, sensor
+        sleep(1)
+
+
+def run_once():
+    # Keep the same lock across script names and automatic/manual launches.
+    with (Path.home() / ".smart-study-detector.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            owner = lock.read().strip() or "unknown"
+            raise SystemExit(f"SmartStudyClock detector already running (PID {owner}).") from None
+        lock.seek(0)
+        lock.truncate()
+        lock.write(str(getpid()))
+        lock.flush()
+        main()
+
+
 def main():
     if not FACE_MODEL.is_file():
         raise SystemExit(f"Save the YuNet model beside the script: {FACE_MODEL}")
@@ -100,10 +142,8 @@ def main():
     swing = Event()
     stop = Event()
 
-    with (
-        AngularServo(17, min_angle=0, max_angle=SERVO_TRAVEL, initial_angle=None) as servo,
-        DistanceSensor(trigger=23, echo=24, max_distance=4.0, partial=True) as ultrasonic,
-    ):
+    pins, servo, ultrasonic = open_gpio()
+    with pins:
         camera = cv2.VideoCapture(0)
         worker = Thread(target=move_servo, args=(servo, swing, stop))
         pending = deque(maxlen=1)
@@ -177,6 +217,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        run_once()
     except KeyboardInterrupt:
         pass
