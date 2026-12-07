@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Smart Study Clock</title>
+    <style>
+      body { max-width: 700px; margin: 40px auto; padding: 0 18px; font: 18px Arial, sans-serif; background:#101827; color:#f8fafc; }
+      h1 { margin-bottom: 4px; } .sub { color:#a5b4cf; margin-top:0; } .live { color:#86efac; font-weight:bold; }
+      #alert { padding: 12px 16px; border-radius: 10px; margin-top: 18px; font-size: 0.95rem; font-weight: bold; background: #1e293b; color: #a5b4cf; }
+      #alert.good { background: rgba(22, 101, 52, 0.35); color: #86efac; border: 1px solid #166534; }
+      #alert.warn { background: rgba(153, 27, 27, 0.4); color: #fca5a5; border: 1px solid #991b1b; }
+      #cards { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin:20px 0 28px; }
+      .card { background:#1e293b; border-radius:12px; padding:18px; border: 1px solid transparent; transition: 0.2s; }
+      .card.danger { border-color: #ef4444; background: rgba(127, 29, 29, 0.25); }
+      .card small { color:#a5b4cf; } .number { font-size:2rem; font-weight:bold; margin:8px 0; }
+      #updated { color:#a5b4cf; font-size: 0.9rem; } @media(max-width:560px) { #cards { grid-template-columns:1fr; } }
+    </style>
+  </head>
+  <body>
+    <h1>Smart Study Clock</h1>
+    <p class="sub"><span class="live">● LIVE</span> <span id="node">Connecting…</span></p>
+
+    <div id="alert">Checking study environment…</div>
+
+    <div id="cards">
+      <div class="card" id="lightCard"><small>Light</small><div class="number" id="light">—</div><small id="lightStatus">—</small></div>
+      <div class="card" id="soundCard"><small>Sound</small><div class="number" id="sound">—</div><small id="soundStatus">—</small></div>
+      <div class="card" id="tempCard"><small>Temperature</small><div class="number" id="temp">—</div><small>Room temperature</small></div>
+    </div>
+
+    <p id="updated">Waiting for the first sensor log…</p>
+
+    <script>
+      const url = "https://smart-study-clock-23-default-rtdb.asia-southeast1.firebasedatabase.app/sensor_logs.json";
+      let logs = {};
+      const show = (id, text) => document.getElementById(id).textContent = text;
+      const number = (x, suffix = "") => x != null && Number.isFinite(Number(x)) ? Number(x).toFixed(0) + suffix : "—";
+
+      function setByPath(root, path, value) {
+        const parts = path.split("/").filter(Boolean);
+        if (parts.length === 0) return value || {};
+        let cur = root;
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!cur[parts[i]] || typeof cur[parts[i]] !== "object") cur[parts[i]] = {};
+          cur = cur[parts[i]];
+        }
+        if (value === null) {
+          delete cur[parts[parts.length - 1]];
+        } else {
+          cur[parts[parts.length - 1]] = value;
+        }
+        return root;
+      }
+
+      function collectRecords(node, list = []) {
+        if (!node || typeof node !== "object") return list;
+        if (node.esp && typeof node.esp === "object") {
+          list.push({ ...node.esp, timestamp: node.timestamp });
+          return list;
+        }
+        if ("brightness_percent" in node || "sound_percent" in node || "temperature" in node || "light_raw" in node) {
+          list.push(node);
+          return list;
+        }
+        for (const val of Object.values(node)) {
+          collectRecords(val, list);
+        }
+        return list;
+      }
+
+      function timestampMillis(value) {
+        const timestamp = Number(value);
+        if (!Number.isFinite(timestamp)) return Number.NaN;
+        return timestamp < 1e12 ? timestamp * 1000 : timestamp;
+      }
+
+      function render() {
+        const records = collectRecords(logs);
+        const latest = records.sort((a, b) => (timestampMillis(b.timestamp) || 0) - (timestampMillis(a.timestamp) || 0))[0];
+        if (!latest) return;
+
+        show("node", "Node: " + (latest.node_id || "NODE_01"));
+        show("light", number(latest.brightness_percent, "%"));
+        show("sound", number(latest.sound_percent, "%"));
+        show("temp", latest.temperature != null && Number.isFinite(Number(latest.temperature)) ? Number(latest.temperature).toFixed(1) + "°C" : "—");
+        show("lightStatus", latest.light_status || "—");
+        show("soundStatus", latest.sound_status || "—");
+
+        const date = new Date(timestampMillis(latest.timestamp));
+        show("updated", "Last update: " + (Number.isNaN(date.valueOf()) ? latest.timestamp : date.toLocaleString()));
+
+        const isDark = latest.light_status === "DARK";
+        const isLoud = latest.sound_status === "LOUD";
+        document.getElementById("lightCard").classList.toggle("danger", isDark);
+        document.getElementById("soundCard").classList.toggle("danger", isLoud);
+
+        const alertBox = document.getElementById("alert");
+        const warnings = [];
+        if (isDark) warnings.push("Light level is too low (DARK)");
+        if (isLoud) warnings.push("Noise level is too high (LOUD)");
+
+        if (warnings.length > 0) {
+          alertBox.className = "warn";
+          alertBox.textContent = "⚠️ Warning: " + warnings.join(" and ");
+        } else {
+          alertBox.className = "good";
+          alertBox.textContent = "✓ Study environment is optimal";
+        }
+      }
+
+      const stream = new EventSource(url);
+      stream.addEventListener("put", event => {
+        const payload = JSON.parse(event.data);
+        logs = setByPath(logs, payload.path || "/", payload.data);
+        render();
+      });
+      stream.addEventListener("patch", event => {
+        const payload = JSON.parse(event.data);
+        if (!payload.path || payload.path === "/") {
+          Object.assign(logs, payload.data || {});
+        } else {
+          const parts = payload.path.split("/").filter(Boolean);
+          let cur = logs;
+          for (const p of parts) {
+            if (!cur[p] || typeof cur[p] !== "object") cur[p] = {};
+            cur = cur[p];
+          }
+          Object.assign(cur, payload.data || {});
+        }
+        render();
+      });
+      stream.onerror = () => show("updated", "Connection interrupted — retrying automatically…");
+    </script>
+  </body>
+</html>
