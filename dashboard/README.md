@@ -6,7 +6,9 @@ rendered automatically without refreshing the browser.
 
 ## Run it
 
-1. Run `npm run dev` from this folder.
+Install Node.js (with npm) and Python 3. From the `dashboard/` directory:
+
+1. Run `npm run dev`.
 2. Open http://localhost:3000.
 
 The database URL is already in `index.html`. No API key is needed for this REST
@@ -48,8 +50,21 @@ The dashboard also accepts older flat records such as:
 }
 ```
 
-It also accepts `sensor_logs` as an array. The record with the latest numeric
-`timestamp` is displayed.
+It also accepts `sensor_logs` as an array. The latest sensor record is used
+for the live display. Live AI readings expire after 10 seconds.
+
+## Study Sessions
+
+The Gateway starts a study session when it starts on the Raspberry Pi. It
+records the end time during its shutdown procedure. It saves a summary under
+`sensor_logs` at startup, when a new detection alert is counted, and at
+shutdown. The summary stores the session ID, node ID, start and end times,
+and separate counts for phone and missing-face alerts. Each continuous alert
+counts once when its countdown reaches zero.
+
+The dashboard shows the latest 20 sessions and calculates duration from the
+saved start and end times. When the latest session has an end time, the
+dashboard hides live readings and keeps the saved statistics visible.
 
 ## Database rules: important
 
@@ -70,9 +85,11 @@ For a short local read-only demonstration, the narrowest simple rule is:
 }
 ```
 
-This intentionally blocks the Pi from writing, so only use it after confirming
-your writer does not need access or while testing a copied database. For a real
-deployment, use Firebase Authentication: require `auth != null` for dashboard
-reads and give the Pi a properly authenticated writer identity (or send Pi data
-through a trusted server/Cloud Function). Do not put service-account credentials
-or Firebase admin keys in `.env.local` or browser code.
+These rules are for a read-only demo with existing data. For a live demo, the
+Pi needs write access to `sensor_logs`.
+
+The current dashboard opens an unauthenticated REST stream. If you require
+authentication for reads, update the dashboard to sign in and supply a valid
+Firebase ID token when opening the stream. Grant the Pi write access through
+its own authenticated writer identity or use a trusted backend. Keep service
+account credentials and Firebase admin keys out of browser code.
